@@ -75,9 +75,10 @@ def _format_spec(answer_format: str) -> dict[str, Any]:
 
 def _as_decimal(value: Any) -> Decimal | None:
     try:
-        return Decimal(str(value).strip().strip("{}"))
+        dec = Decimal(str(value).strip().strip("{}"))
     except (InvalidOperation, ValueError):
         return None
+    return dec if dec.is_finite() else None
 
 
 def _number_from_text(text: str) -> Decimal | None:
