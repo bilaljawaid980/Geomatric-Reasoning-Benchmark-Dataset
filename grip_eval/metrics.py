@@ -49,6 +49,8 @@ def bootstrap_metric(
 
     if frame.empty:
         raise ValueError("Cannot summarize an empty frame")
+    if resamples <= 0:
+        raise ValueError("resamples must be positive")
     working = frame.copy()
     working["_item"] = working["domain"].astype(str) + "/" + working["stem"].astype(str)
     accuracy, baseline = _observed(working, correct_column)
