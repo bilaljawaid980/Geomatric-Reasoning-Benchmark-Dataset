@@ -55,14 +55,33 @@ def normalize_approved_equivalent(value: Any) -> str:
 
 
 def _answer_body(response_raw: str) -> str:
-    """Remove a surrounding code fence and an optional ANSWER: prefix."""
+    """Remove a surrounding code fence, Markdown wrapper, and optional ANSWER: prefix."""
 
     text = response_raw.strip()
     text = re.sub(r"^```(?:\w+)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
-    match = re.search(r"\bANSWER\s*:\s*", text, flags=re.IGNORECASE)
-    if match:
-        text = text[match.end() :]
+    matches = list(
+        re.finditer(
+            r"(?P<lead>[*_]{1,2})?\bANSWER(?P<mid>[*_]{1,2})?\s*:(?P<close>[*_]{1,2})?\s*",
+            text,
+            flags=re.IGNORECASE,
+        )
+    )
+    if matches:
+        last = matches[-1]
+        text = text[last.end() :].strip()
+        lead = last.group("lead")
+        if lead and not (last.group("mid") or last.group("close")) and text.endswith(lead):
+            text = text[: -len(lead)].strip()
+    for wrapper in ("**", "__", "`", "*", "_"):
+        if (
+            len(text) > 2 * len(wrapper)
+            and text.startswith(wrapper)
+            and text.endswith(wrapper)
+            and wrapper not in text[len(wrapper) : -len(wrapper)]
+        ):
+            text = text[len(wrapper) : -len(wrapper)].strip()
+            break
     return text.strip()
 
 
@@ -161,7 +180,9 @@ def _structured_equal(actual: Any, expected: Any) -> bool:
         and isinstance(actual, (int, float))
         and not isinstance(actual, bool)
     ):
-        return Decimal(str(actual)) == Decimal(str(expected))
+        actual_dec = _as_decimal(actual)
+        expected_dec = _as_decimal(expected)
+        return actual_dec is not None and expected_dec is not None and actual_dec == expected_dec
     return normalize_approved_equivalent(actual) == normalize_approved_equivalent(expected)
 
 

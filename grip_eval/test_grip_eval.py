@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from decimal import Decimal
+from pathlib import Path
 
 from grip_eval.config import MODELS, PRICE_TABLE_USD_PER_MILLION, fallback_cost_usd, validate_model_config
 from grip_eval.parsing import (
@@ -18,11 +20,19 @@ from grip_eval.parsing import (
 try:
     import pandas as pd
 
+    from grip_eval.manifest import MANIFEST_COLUMNS, load_manifest, select_models
     from grip_eval.metrics import above_baseline_score, bootstrap_metric, metric_dict
 
     HAS_PANDAS = True
 except ImportError:
     HAS_PANDAS = False
+
+try:
+    from grip_eval.openrouter import _response_text, _usage_fields
+
+    HAS_OPENAI = True
+except ImportError:
+    HAS_OPENAI = False
 
 
 class ParsingTests(unittest.TestCase):
@@ -82,6 +92,39 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(parsed, ParsedAnswer(False, error="empty response"))
         self.assertFalse(compare_answer(parsed, "A", "exact"))
 
+    def test_markdown_bold_and_repeated_answer_prefixes(self) -> None:
+        for raw in (
+            "**ANSWER:** [1, 2]",
+            "**ANSWER: [1, 2]**",
+            "ANSWER: **[1, 2]**",
+            "ANSWER: `[1, 2]`",
+        ):
+            parsed = parse_answer(raw, "exact", "[1, 2]")
+            self.assertTrue(parsed.parse_ok, raw)
+            self.assertTrue(compare_answer(parsed, "[1, 2]", "exact"), raw)
+
+        parsed_colon_outside = parse_answer("**Answer**: yes", "exact", "yes")
+        self.assertTrue(parsed_colon_outside.parse_ok)
+        self.assertTrue(compare_answer(parsed_colon_outside, "yes", "exact"))
+
+        parsed_repeated = parse_answer(
+            "To find the answer: sum 20 and 22. Final ANSWER: 42",
+            '{"type": "numeric"}',
+            "42",
+        )
+        self.assertTrue(parsed_repeated.parse_ok)
+        self.assertEqual(parsed_repeated.value, Decimal("42"))
+        self.assertTrue(compare_answer(parsed_repeated, "42", '{"type": "numeric"}'))
+
+    def test_structured_comparison_rejects_non_finite_floats(self) -> None:
+        parsed_inf = parse_answer('{"x": Infinity}', "exact", '{"x": Infinity}')
+        self.assertTrue(parsed_inf.parse_ok)
+        self.assertFalse(compare_answer(parsed_inf, '{"x": Infinity}', "exact"))
+
+        parsed_nan = parse_answer("[NaN]", "exact", "[NaN]")
+        self.assertTrue(parsed_nan.parse_ok)
+        self.assertFalse(compare_answer(parsed_nan, "[NaN]", "exact"))
+
 
 class ConfigTests(unittest.TestCase):
     def test_all_models_validate_and_have_price_entries(self) -> None:
@@ -140,6 +183,85 @@ class MetricsTests(unittest.TestCase):
         summary = bootstrap_metric(single, "correct", resamples=50, seed=7)
         self.assertTrue(summary.no_signal)
         self.assertIsNone(summary.above_baseline)
+
+
+@unittest.skipUnless(HAS_PANDAS, "pandas is required for grip_eval.manifest tests")
+class ManifestTests(unittest.TestCase):
+    def test_select_models_preserves_config_order_and_deduplicates(self) -> None:
+        available = ["alpha", "beta", "gamma"]
+        self.assertEqual(select_models("gamma, alpha, gamma", available), ["alpha", "gamma"])
+        default_copy = select_models(None, available)
+        self.assertEqual(default_copy, available)
+        self.assertIsNot(default_copy, available)
+        self.assertEqual(select_models(" , ", available), available)
+        with self.assertRaises(ValueError):
+            select_models("alpha,unknown", available)
+
+    def test_load_manifest_rejects_non_integer_levels_and_duplicates(self) -> None:
+        def _write_csv(rows: list[dict[str, str]]) -> Path:
+            tmp = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False)
+            pd.DataFrame(rows, columns=MANIFEST_COLUMNS).to_csv(tmp.name, index=False)
+            tmp.close()
+            self.addCleanup(lambda p=tmp.name: Path(p).unlink(missing_ok=True))
+            return Path(tmp.name)
+
+        base_row = {
+            "row_id": "r1",
+            "domain": "plane",
+            "stem": "s1",
+            "image_path": "img.png",
+            "question_id": "q1",
+            "level": "3",
+            "prompt": "?",
+            "ground_truth": "A",
+            "answer_format": "exact",
+            "tolerance": "",
+            "in_core_subset": "true",
+        }
+        valid = load_manifest(_write_csv([base_row]))
+        self.assertEqual(int(valid.loc[0, "level"]), 3)
+        self.assertTrue(bool(valid.loc[0, "in_core_subset"]))
+
+        float_level_row = dict(base_row, level="2.9")
+        with self.assertRaises(ValueError):
+            load_manifest(_write_csv([float_level_row]))
+
+        with self.assertRaises(ValueError):
+            load_manifest(_write_csv([base_row, base_row]))
+
+
+@unittest.skipUnless(HAS_OPENAI, "openai is required for grip_eval.openrouter tests")
+class OpenRouterTests(unittest.TestCase):
+    def test_response_text_handles_string_and_multipart_content(self) -> None:
+        self.assertEqual(
+            _response_text({"choices": [{"message": {"content": "ANSWER: 5"}}]}),
+            "ANSWER: 5",
+        )
+        self.assertEqual(
+            _response_text(
+                {
+                    "choices": [
+                        {"message": {"content": [{"type": "text", "text": "ANSWER: "}, {"type": "text", "text": "5"}]}}
+                    ]
+                }
+            ),
+            "ANSWER: 5",
+        )
+        self.assertEqual(_response_text({}), "")
+
+    def test_usage_fields_guards_invalid_and_non_finite_costs(self) -> None:
+        self.assertEqual(
+            _usage_fields({"usage": {"prompt_tokens": 10, "completion_tokens": 4, "cost": "0.0025"}}),
+            (10, 4, 0, 0.0025),
+        )
+        self.assertEqual(
+            _usage_fields({"usage": {"prompt_tokens": 10, "completion_tokens": 4, "cost": ""}}),
+            (10, 4, 0, None),
+        )
+        self.assertEqual(
+            _usage_fields({"usage": {"prompt_tokens": 10, "completion_tokens": 4, "cost": "NaN"}}),
+            (10, 4, 0, None),
+        )
 
 
 if __name__ == "__main__":
