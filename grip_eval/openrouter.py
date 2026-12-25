@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import mimetypes
 import time
 from dataclasses import dataclass
@@ -73,9 +74,15 @@ def _usage_fields(payload: dict[str, Any]) -> tuple[int, int, int, float | None]
         or 0
     )
     direct_cost = usage.get("cost", payload.get("cost"))
-    return input_tokens, output_tokens, reasoning_tokens, (
-        float(direct_cost) if direct_cost is not None else None
-    )
+    parsed_cost: float | None = None
+    if direct_cost is not None and direct_cost != "":
+        try:
+            candidate = float(direct_cost)
+        except (TypeError, ValueError):
+            candidate = math.nan
+        if math.isfinite(candidate):
+            parsed_cost = candidate
+    return input_tokens, output_tokens, reasoning_tokens, parsed_cost
 
 
 class OpenRouterClient:
